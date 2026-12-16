@@ -24,10 +24,11 @@ def test_init_creates_table_with_every_spec_column_and_is_idempotent(db):
     assert set(columns) == {
         "action_id", "run_id", "span_id", "action_type", "system", "entity_key", "params", "result",
         "error", "status", "evidence", "check", "checker_version", "duplicate_of", "attempts", "next_check_at",
-        "deadline_at", "notified", "cloud_sent", "otel_exported", "created_at", "updated_at",
+        "deadline_at", "notified", "cloud_sent", "otel_exported", "created_at", "updated_at", "input_freshness",
     }
     assert columns["run_id"] == columns["span_id"] == columns["duplicate_of"] == columns["check"] == "YES"
     assert columns["checker_version"] == "YES"  # rows with no verdict yet keep NULL
+    assert columns["input_freshness"] == "YES"  # tools without fresh=Input(...) keep NULL
 
 
 def test_wrapped_tool_returns_result_unchanged_and_records_one_pending_row(db):

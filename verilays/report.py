@@ -3,6 +3,8 @@ import datetime
 import psycopg
 from psycopg.rows import dict_row
 
+from verilays import freshness
+
 # Column order of the count table; a status not listed here goes at the end.
 # verified_late gets its own column next to verified: the write checked out, just after
 # the deadline, so it is neither a plain verified nor a failure.
@@ -25,6 +27,7 @@ def report(dsn):
             " FROM verilays_actions a"
             " LEFT JOIN verilays_actions first ON first.action_id = a.duplicate_of"
             " WHERE a.status = ANY(%s) OR a.duplicate_of IS NOT NULL"
+            " OR a.input_freshness->>'freshness' = 'stale'"
             " ORDER BY a.created_at, a.action_id",
             (NEEDS_ATTENTION,),
         ).fetchall()
@@ -74,14 +77,23 @@ def attention_line(row):
         reasons.append(row["error"])
     elif status in NEEDS_ATTENTION:
         reasons.append(str(row["evidence"]))  # a custom check's mismatch
+    stale = freshness.describe(row.get("input_freshness"))
+    if stale:
+        reasons.append(stale)
     if row["duplicate_of"] is not None:
         first_id = str(row["duplicate_of"])[:8]
         reasons.append(f"duplicate of {first_id}, {int(row['seconds_after'])}s later")
     if row.get("checker_version"):
         reasons.append(f"checked by verilays {row['checker_version']}")
 
-    # A duplicate that needs no attention is labelled by that, not by its (good) status.
-    label = status if status in NEEDS_ATTENTION or row["duplicate_of"] is None else "duplicate"
+    # A write that needs no attention itself is labelled by why it's listed (stale input, a duplicate),
+    # not by its (good) status; its reasons still name both.
+    label = status
+    if status not in NEEDS_ATTENTION:
+        if stale:
+            label = "stale input"
+        elif row["duplicate_of"] is not None:
+            label = "duplicate"
     params = " ".join(f"{name}={value}" for name, value in row["params"].items())
     short_id = str(row["action_id"])[:8]
     return f"{short_id}  {label:<11}  {params}  {'; '.join(reasons)}"

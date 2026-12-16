@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS verilays_actions (
     "check" jsonb,
     checker_version text,
     duplicate_of uuid,
+    input_freshness jsonb,
     attempts int NOT NULL DEFAULT 0,
     next_check_at timestamptz,
     deadline_at timestamptz NOT NULL,
@@ -67,6 +68,11 @@ ADD_CLOUD_SENT = """
 ALTER TABLE verilays_actions ADD COLUMN IF NOT EXISTS cloud_sent boolean NOT NULL DEFAULT false
 """
 
+# Stores created before fresh=Input(...) existed get the column; their rows keep NULL (no input rechecked).
+ADD_INPUT_FRESHNESS = """
+ALTER TABLE verilays_actions ADD COLUMN IF NOT EXISTS input_freshness jsonb
+"""
+
 
 def _json_default(value):
     """A value json can't write: an Enum as its value, what the tool writes to the column;
@@ -87,18 +93,21 @@ def create_table(dsn):
             conn.execute(ADD_CHECKER_VERSION)
             conn.execute(ADD_OTEL_EXPORTED)
             conn.execute(ADD_CLOUD_SENT)
+            conn.execute(ADD_INPUT_FRESHNESS)
     except Exception as e:
         log.warning("failed to create verilays tables: %s", e)
 
 def insert_action(dsn, action_type, system, params, result, deadline=datetime.timedelta(minutes=1),
-                  status="pending", error=None, check=None, run_id=None, span_id=None):
+                  status="pending", error=None, check=None, run_id=None, span_id=None, input_freshness=None):
     """Insert one action and return its row, as the worker reads it."""
     # shortcut: one connection per call; add a pool if tool-call latency shows it.
     with psycopg.connect(dsn, connect_timeout=5, row_factory=dict_row) as conn:
         return conn.execute(
             """INSERT INTO verilays_actions
-               (action_type, system, params, result, status, next_check_at, deadline_at, error, "check", run_id, span_id)
-               VALUES (%s, %s, %s, %s, %s, now(), now() + %s, %s, %s, %s, %s) RETURNING *""",
+               (action_type, system, params, result, status, next_check_at, deadline_at, error, "check", run_id, span_id,
+                input_freshness)
+               VALUES (%s, %s, %s, %s, %s, now(), now() + %s, %s, %s, %s, %s, %s) RETURNING *""",
             (action_type, system, _jsonb(params), _jsonb(result), status, deadline, error,
-             _jsonb(check) if check else None, run_id, span_id),
+             _jsonb(check) if check else None, run_id, span_id,
+             _jsonb(input_freshness) if input_freshness else None),
         ).fetchone()

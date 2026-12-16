@@ -190,6 +190,16 @@ def set_stock(product_id, new_stock): ...
 
 A relative update like `stock = stock - 2` can be checked only for values known in advance, not for the change itself ([#133](https://github.com/yinoni/verilays/issues/133)). Pass the new value instead, as `set_stock` does.
 
+**A tool that acts on something the agent read earlier**, like charging a price it looked up: a price changed in between makes a write that matches the request exactly and is still wrong. `fresh=` rechecks the source row right before the tool runs:
+
+```python
+@verilays.action.postgres(table="charges", lookup_field="id", fields_to_compare=["amount"],
+                          fresh=verilays.Input(table="products", key={"id": "product_id"}, fields={"price": "amount"}))
+def charge(product_id, amount): ...
+```
+
+The action's `input_freshness` is then `fresh`, `stale` (naming the fields that changed, or the row that's gone) or `unknown` (the database didn't answer within 2 seconds; the tool still runs). It sits next to the status, not in place of it: a charge can be `verified` and built on a stale price, and the report lists it as `stale input`. With `check_now`, the agent's note says so too. Postgres does the comparing, so only the changed fields' names come back and are saved, never their values. The recheck runs before the tool, so the tool's own write to that row never counts as a change, but a change in the milliseconds between the recheck and the write isn't caught; to close that, put the condition in the write itself (`UPDATE ... WHERE id = %s AND price = %s`). A relative update like `stock = stock - 1` doesn't need `fresh=`.
+
 **4. Run your agent, then read the report:**
 
 ```

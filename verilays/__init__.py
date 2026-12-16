@@ -13,14 +13,15 @@ import threading
 import time
 from collections.abc import Callable
 
-from verilays import store
+from verilays import freshness, store
 from verilays.checks import CHECKER_VERSION, CheckResult, ConfigError, by_column, check_with_finder
+from verilays.freshness import Input
 from verilays.systems import SYSTEMS
 from verilays.systems.google_calendar import GoogleCalendarCheck
 from verilays.systems.mews import MewsCheck
 from verilays.systems.mongodb import MongoCheck
 from verilays.systems.mysql import MySQLCheck
-from verilays.systems.postgres import PostgresCheck
+from verilays.systems.postgres import Postgres, PostgresCheck
 from verilays.systems.stripe import StripeCheck
 from opentelemetry import trace
 
@@ -83,7 +84,7 @@ def _start_worker(seconds):
 
 
 def _record(type, system, arguments, result, deadline, status="pending", error=None, check=None, run_id=None,
-            span_id=None, saved_fields=None):
+            span_id=None, saved_fields=None, input_freshness=None):
     if _dsn is None:
         log.warning("%s not recorded: verilays.init(dsn) was never called", type)
         return
@@ -99,7 +100,8 @@ def _record(type, system, arguments, result, deadline, status="pending", error=N
         result = {lookup: result[lookup]} if isinstance(result, dict) and lookup in result else None
     try:
         return store.insert_action(_dsn, type, system, arguments, result, deadline, status=status,
-                                   error=error, check=check, run_id=run_id, span_id=span_id)
+                                   error=error, check=check, run_id=run_id, span_id=span_id,
+                                   input_freshness=input_freshness)
     except Exception as e:
         log.warning("insert record error: %s", e)
 
@@ -186,6 +188,50 @@ def _check_now(name, system, check, verify, row):
     return {**outcome, "evidence": last.evidence if last else {}}
 
 
+# How long fresh=Input(...) may hold the tool before it runs; past this the input is unknown and the tool runs.
+FRESH_SECONDS = 2
+
+# The systems fresh=Input(...) can read a source row from: system name → the System with input_changed.
+_INPUT_SYSTEMS = {"postgres": Postgres()}
+
+
+def _read_input(system, fresh, arguments):
+    """Read the source row on check_now's connection for the database, and say which fields changed."""
+    reader = _INPUT_SYSTEMS[system]
+    connections = _connections[system]
+    with _locks[system]:
+        env, value = fresh.read_env(reader.env_prefix)
+        if connections.get(value) is None:
+            connections[value] = reader.connect(value, env)
+        client = connections[value]
+        try:
+            return reader.input_changed(client, fresh, arguments)
+        except Exception as e:
+            if reader.is_down(e):  # the next recheck reconnects
+                reader.close(client)
+                del connections[value]
+            raise
+
+
+def _freshness(name, system, fresh, arguments):
+    """Recheck the tool's input against its source, before the tool runs: what the action stores in input_freshness.
+
+    fresh, stale (changed names the fields, never their values) or unknown. Never raises, and never holds
+    the tool much longer than FRESH_SECONDS: a missing setting, a database that's down or a recheck that's
+    stuck is unknown, with a warning, and the tool runs as usual.
+    """
+    future = _check_pool.submit(_read_input, system, fresh, arguments)
+    try:
+        found = future.result(timeout=FRESH_SECONDS)
+    except Exception as e:
+        if not future.done():
+            log.warning("%s input not rechecked: the recheck took longer than %ss", name, FRESH_SECONDS)
+        else:
+            log.warning("%s input not rechecked: %s", name, e)
+        return {"freshness": "unknown", "checked_at": freshness.now_iso()}
+    return freshness.judge(found)
+
+
 def start_run() -> None:
     """Collect the check_now outcomes of the run that starts next, for summary().
 
@@ -237,6 +283,9 @@ def _describe_outcome(outcome):
             expected = json.dumps(values["expected"], default=str)
             fields.append(f"{field} expected {expected}, differs")
         line += ": " + "; ".join(fields)
+    stale = freshness.describe(outcome.get("input"))
+    if stale:
+        line += f"; {stale}"
     return line
 
 
@@ -273,7 +322,8 @@ def _arguments(name, bound, from_state):
 
 def _action(tool_name: str | None = None, *, system: str, verify: Callable | None = None, check: dict | None = None,
            deadline: str = "1m", from_state: bool = False,
-           saved_fields: tuple[str, tuple[str, ...]] | None = None, check_now: bool = False) -> Callable:
+           saved_fields: tuple[str, tuple[str, ...]] | None = None, check_now: bool = False,
+           fresh: Input | None = None) -> Callable:
     """With check (saved in the row), the worker needs no app code; without it, verify is required.
 
     tool_name: the function's name when left out; pass it when the agent knows the tool by another name.
@@ -283,9 +333,12 @@ def _action(tool_name: str | None = None, *, system: str, verify: Callable | Non
     from_state: read the checked fields from the first argument (a LangGraph node's state).
     saved_fields: the lookup name and the argument names to keep for a finder-based check.
     check_now: also check the write right after the tool returns, for the run's note to the LLM (see _check_now).
+    fresh: recheck the input against its source right before the tool runs (see _freshness).
     The tool's return value doesn't change.
     """
     deadline = parse_duration(deadline)
+    if fresh is not None and system not in _INPUT_SYSTEMS:
+        raise TypeError(f"fresh=Input(...) reads from {sorted(_INPUT_SYSTEMS)}, not {system!r}")
     if check is None:
         if not callable(verify):
             raise TypeError(f"verify must be a function, got {verify!r}")
@@ -304,17 +357,23 @@ def _action(tool_name: str | None = None, *, system: str, verify: Callable | Non
                 bound = sig.bind(*args, **kwargs)
                 bound.apply_defaults()
                 arguments = _arguments(name, bound, from_state)
+                input_freshness = None
+                if fresh is not None and arguments is not None:
+                    # Before the tool: after it, the agent's own write would always look like a change.
+                    input_freshness = await asyncio.to_thread(_freshness, name, system, fresh, arguments)
                 try:
                     result = await fn(*args, **kwargs)  # the only real difference: await
                 except Exception as e:
                     _record(name, system, arguments, None, deadline, status="failed", error=repr(e),
-                            check=check, run_id=run_id, span_id=span_id, saved_fields=saved_fields)
+                            check=check, run_id=run_id, span_id=span_id, saved_fields=saved_fields,
+                            input_freshness=input_freshness)
                     raise
                 row = _record(name, system, arguments, result, deadline, check=check, run_id=run_id,
-                              span_id=span_id, saved_fields=saved_fields)
+                              span_id=span_id, saved_fields=saved_fields, input_freshness=input_freshness)
                 if check_now and (checks := _run_checks(name)) is not None:
                     # In a thread: the check blocks, and the event loop must keep running other calls.
-                    checks.append(await asyncio.to_thread(_check_now, name, system, check, verify, row))
+                    outcome = await asyncio.to_thread(_check_now, name, system, check, verify, row)
+                    checks.append(_with_input(outcome, input_freshness))
                 return result
         else:
             @functools.wraps(fn)
@@ -323,21 +382,33 @@ def _action(tool_name: str | None = None, *, system: str, verify: Callable | Non
                 bound = sig.bind(*args, **kwargs)
                 bound.apply_defaults()
                 arguments = _arguments(name, bound, from_state)
+                input_freshness = None
+                if fresh is not None and arguments is not None:
+                    # Before the tool: after it, the agent's own write would always look like a change.
+                    input_freshness = _freshness(name, system, fresh, arguments)
                 try:
                     result = fn(*args, **kwargs)
                 except Exception as e:
                     _record(name, system, arguments, None, deadline, status="failed", error=repr(e),
-                            check=check, run_id=run_id, span_id=span_id, saved_fields=saved_fields)
+                            check=check, run_id=run_id, span_id=span_id, saved_fields=saved_fields,
+                            input_freshness=input_freshness)
                     raise
                 row = _record(name, system, arguments, result, deadline, check=check, run_id=run_id,
-                              span_id=span_id, saved_fields=saved_fields)
+                              span_id=span_id, saved_fields=saved_fields, input_freshness=input_freshness)
                 if check_now and (checks := _run_checks(name)) is not None:
-                    checks.append(_check_now(name, system, check, verify, row))
+                    checks.append(_with_input(_check_now(name, system, check, verify, row), input_freshness))
                 return result
 
         return wrapper
 
     return decorate
+
+
+def _with_input(outcome, input_freshness):
+    """A check_now outcome, plus the input recheck when the tool has fresh=Input(...)."""
+    if input_freshness is None:
+        return outcome
+    return {**outcome, "input": input_freshness}
 
 
 def _leave_unchecked(fn, tool_name, error):
@@ -350,7 +421,8 @@ def _postgres(tool_name: str | None = None, *, table: str, instance: str | None 
               db: str | None = None, url_env: str | None = None,
               lookup_field: str | dict, fields_to_compare: list[str] | dict | None = None,
               deadline: str = "1m", duplicate_window: str = "1m", exists: bool = True,
-              expected: dict | None = None, from_state: bool = False, check_now: bool = False) -> Callable:
+              expected: dict | None = None, from_state: bool = False, check_now: bool = False,
+              fresh: Input | None = None) -> Callable:
     """The worker reads the database's URL from VERILAYS_POSTGRES and checks the row with pg_row_matches.
 
     instance: only when the agent writes to more than one database; instance="crm" reads VERILAYS_POSTGRES_CRM instead.
@@ -367,11 +439,16 @@ def _postgres(tool_name: str | None = None, *, table: str, instance: str | None 
     expected: {"status": "cancelled"} for values the tool sets that aren't its arguments;
     a field in both fields_to_compare and expected is checked against expected.
     check_now: also check the write right after the tool returns, for the run's note to the LLM.
+    fresh: verilays.Input(table="products", key={"id": "product_id"}, fields=["price"]) rechecks, right before
+    the tool runs, that the row the agent read still holds the values it passed; input_freshness is then
+    fresh, stale (with the changed fields' names) or unknown. Only the names are saved, never the values.
     """
     if fields_to_compare is None:
         fields_to_compare = []
     # Fail open: a mistake here must not break the tool, only leave it unchecked.
     try:
+        if fresh is not None and not isinstance(fresh, Input):
+            raise TypeError(f"fresh must be verilays.Input(...), got {fresh!r}")
         parse_duration(deadline)
         parse_duration(duplicate_window)
         check = PostgresCheck(instance=instance, env_var=env_var, db=db, url_env=url_env, table=table,
@@ -382,9 +459,10 @@ def _postgres(tool_name: str | None = None, *, table: str, instance: str | None 
         return lambda fn: _leave_unchecked(fn, tool_name, error)
 
     record = _action(tool_name, system="postgres", check=dataclasses.asdict(check), deadline=deadline,
-                     from_state=from_state, check_now=check_now)
+                     from_state=from_state, check_now=check_now, fresh=fresh)
 
-    return _require_arguments(record, tool_name, check.fields_to_compare.values(), from_state)
+    return _require_arguments(record, tool_name, check.fields_to_compare.values(), from_state,
+                              fresh.arguments() if fresh is not None else ())
 
 
 def _mysql(tool_name: str | None = None, *, table: str, instance: str | None = None, env_var: str | None = None,
@@ -589,14 +667,15 @@ def _mews(tool_name: str | None = None, *, instance: str | None = None, env_var:
     return _require_arguments(record, tool_name, check.fields_to_compare.values(), from_state)
 
 
-def _require_arguments(record, tool_name, compared_arguments, from_state=False):
+def _require_arguments(record, tool_name, compared_arguments, from_state=False, fresh_arguments=()):
     def decorate(fn):
         if not from_state:
             takes = inspect.signature(fn).parameters
-            missing = [argument for argument in compared_arguments if argument not in takes]
-            if missing:
-                error = f"fields_to_compare names {missing}, which {fn.__name__} doesn't take"
-                return _leave_unchecked(fn, tool_name, error)
+            for setting, arguments in (("fields_to_compare", compared_arguments), ("fresh", fresh_arguments)):
+                missing = [argument for argument in arguments if argument not in takes]
+                if missing:
+                    error = f"{setting} names {missing}, which {fn.__name__} doesn't take"
+                    return _leave_unchecked(fn, tool_name, error)
         return record(fn)
 
     return decorate

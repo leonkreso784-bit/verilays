@@ -37,6 +37,7 @@ Where things live:
 
 - `verilays/__init__.py`: `init`, `action(...)` and `action.postgres(...)`, the decorators people write.
 - `verilays/systems/`: one file per checked system. `systems/base.py` has `SystemCheck`, the settings every check shares, and `System`, the worker side: a system fills in `connect` and `check`, and `System.verify_from_saved` reads the variable and connects once per pass. `systems/postgres.py` has `PostgresCheck`, what the decorator saves; `pg_row_matches`, the lookup; and `class Postgres(System)`, which opens the connection from `VERILAYS_POSTGRES` (or `VERILAYS_POSTGRES_<INSTANCE>`). `SYSTEMS` in `systems/__init__.py` maps a system name to its `verify_from_saved`.
+- `verilays/freshness.py`: `Input`, what `fresh=` takes, and how a recheck becomes `input_freshness`. The recheck itself runs in `verilays/__init__.py` (`_freshness`), before the tool, on `check_now`'s connections; each system that supports it has `input_changed`.
 - `verilays/worker.py`: the check loop.
 - `verilays/store.py`: the action store table. `verilays/report.py`: `verilays report`.
 - `verilays/otel.py`: the `verilays.check` span sent for each final verdict, and the exporter chosen from env vars. `verilays/platforms.py`: the Langfuse score.
