@@ -15,7 +15,7 @@ from collections.abc import Callable
 
 from verilays import freshness, store
 from verilays.checks import CHECKER_VERSION, CheckResult, ConfigError, by_column, check_with_finder
-from verilays.freshness import Input
+from verilays.freshness import Input, Read
 from verilays.systems import SYSTEMS
 from verilays.systems.google_calendar import GoogleCalendarCheck
 from verilays.systems.mews import MewsCheck
@@ -195,8 +195,9 @@ FRESH_SECONDS = 2
 _INPUT_SYSTEMS = {"postgres": Postgres()}
 
 
-def _read_input(system, fresh, arguments):
-    """Read the source row on check_now's connection for the database, and say which fields changed."""
+def _read_input(system, fresh, arguments, method="input_changed"):
+    """Read the source on check_now's connection for the database: which fields changed (input_changed),
+    or a fingerprint of a read's rows (rows_fingerprint)."""
     reader = _INPUT_SYSTEMS[system]
     connections = _connections[system]
     with _locks[system]:
@@ -205,7 +206,7 @@ def _read_input(system, fresh, arguments):
             connections[value] = reader.connect(value, env)
         client = connections[value]
         try:
-            return reader.input_changed(client, fresh, arguments)
+            return getattr(reader, method)(client, fresh, arguments)
         except Exception as e:
             if reader.is_down(e):  # the next recheck reconnects
                 reader.close(client)
@@ -213,23 +214,114 @@ def _read_input(system, fresh, arguments):
             raise
 
 
-def _freshness(name, system, fresh, arguments):
-    """Recheck the tool's input against its source, before the tool runs: what the action stores in input_freshness.
-
-    fresh, stale (changed names the fields, never their values) or unknown. Never raises, and never holds
-    the tool much longer than FRESH_SECONDS: a missing setting, a database that's down or a recheck that's
-    stuck is unknown, with a warning, and the tool runs as usual.
-    """
-    future = _check_pool.submit(_read_input, system, fresh, arguments)
+def _within_budget(name, what, read, *args):
+    """Run a source read on the pool for at most FRESH_SECONDS: its result, or None with a warning."""
+    future = _check_pool.submit(read, *args)
     try:
-        found = future.result(timeout=FRESH_SECONDS)
+        return future.result(timeout=FRESH_SECONDS)
     except Exception as e:
         if not future.done():
-            log.warning("%s input not rechecked: the recheck took longer than %ss", name, FRESH_SECONDS)
+            log.warning("%s %s: the recheck took longer than %ss", name, what, FRESH_SECONDS)
         else:
-            log.warning("%s input not rechecked: %s", name, e)
-        return {"freshness": "unknown", "checked_at": freshness.now_iso()}
-    return freshness.judge(found)
+            log.warning("%s %s: %s", name, what, e)
+        return None
+
+
+def _unknown(reason=None):
+    return {"freshness": "unknown", **({"reason": reason} if reason else {}), "checked_at": freshness.now_iso()}
+
+
+def _freshness(name, system, fresh, arguments):
+    """See _check_freshness; this only makes sure a bug in it can't stop the tool."""
+    try:
+        return _check_freshness(name, system, fresh, arguments)
+    except Exception as e:
+        log.warning("%s input not rechecked: %r", name, e)
+        return _unknown()
+
+
+def _check_freshness(name, system, fresh, arguments):
+    """Recheck the tool's input against its source, before the tool runs: what the action stores in input_freshness.
+
+    fresh, stale (naming the changed fields, or the read whose rows changed, never a value) or unknown.
+    Never raises, and never holds the tool much longer than FRESH_SECONDS: a missing setting, a database
+    that's down or a recheck that's stuck is unknown, with a warning, and the tool runs as usual.
+    """
+    if isinstance(fresh, str):
+        return _read_freshness(name, system, fresh, arguments)
+    found = _within_budget(name, "input not rechecked", _read_input, system, fresh, arguments)
+    return _unknown() if found is None else freshness.judge(found)
+
+
+# verilays.read.postgres(name, ...) specs by name, for the actions whose fresh= names them.
+_read_specs = {}
+
+# What each read saw: (read name, where values) → its fingerprint {"rows", "hash"}, kept in memory, never stored.
+# start_run() gives each run its own; without one, this process's last read for those values counts, so two
+# agents in one process reading the same rows should each call start_run(). The oldest go past _READS_KEPT.
+_reads = contextvars.ContextVar("verilays_reads", default=None)
+_process_reads = collections.OrderedDict()
+_process_reads_lock = threading.Lock()
+_READS_KEPT = 10_000
+
+
+def _remember_read(key, fingerprint):
+    run_reads = _reads.get()
+    if run_reads is not None:
+        run_reads[key] = fingerprint
+        return
+    with _process_reads_lock:
+        _process_reads[key] = fingerprint
+        _process_reads.move_to_end(key)
+        while len(_process_reads) > _READS_KEPT:
+            _process_reads.popitem(last=False)
+
+
+def _recall_read(key):
+    run_reads = _reads.get()
+    if run_reads is not None:
+        return run_reads.get(key)
+    with _process_reads_lock:
+        return _process_reads.get(key)
+
+
+def _read_freshness(name, system, read_name, arguments):
+    """fresh="<read>": rerun the read's query for this tool's where values and compare with what the read saw."""
+    spec = _read_specs.get(read_name)
+    if spec is None:
+        log.warning("%s input not rechecked: no verilays.read named %r", name, read_name)
+        return _unknown(f"no read named {read_name}")
+    try:
+        key = spec.memory_key(arguments)
+    except KeyError as e:
+        log.warning("%s input not rechecked: read %r selects by %s, which %s doesn't take", name, read_name, e, name)
+        return _unknown(f"the tool has no argument {e}")
+    before = _recall_read(key)
+    if before is None:
+        # Nothing to compare with: the read didn't run for these values, or its own fingerprint failed.
+        return _unknown(f"{read_name} wasn't read for these values")
+    now = _within_budget(name, "input not rechecked", _read_input, system, spec, arguments, "rows_fingerprint")
+    return _unknown() if now is None else freshness.judge_read(read_name, before, now)
+
+
+def _fingerprint_read(spec, arguments):
+    """After a read tool returns: remember what its rows look like in the source now. Never raises."""
+    try:
+        _remember_fingerprint(spec, arguments)
+    except Exception as e:
+        log.warning("%s not remembered: %r", spec.name, e)
+
+
+def _remember_fingerprint(spec, arguments):
+    try:
+        key = spec.memory_key(arguments)
+    except KeyError as e:
+        log.warning("%s not remembered: it selects by %s, which the tool doesn't take", spec.name, e)
+        return
+    fingerprint = _within_budget(spec.name, "not remembered", _read_input, "postgres", spec, arguments,
+                                 "rows_fingerprint")
+    if fingerprint is not None:
+        _remember_read(key, fingerprint)
 
 
 def start_run() -> None:
@@ -237,8 +329,11 @@ def start_run() -> None:
 
     For your own agent loop, or a hand-built LangGraph graph: call it before the loop, or before
     graph.invoke, so every step adds to this one list. A list created inside a graph step stays in that step.
+    It also starts the run's own memory of what verilays.read tools saw, so fresh="<read>" compares
+    with this run's reads only.
     """
     _checks.set([])
+    _reads.set({})
 
 
 _STATUS_TEXT = {"confirmed": "confirmed", "not_confirmed_yet": "not confirmed yet",
@@ -442,13 +537,15 @@ def _postgres(tool_name: str | None = None, *, table: str, instance: str | None 
     fresh: verilays.Input(table="products", key={"id": "product_id"}, fields=["price"]) rechecks, right before
     the tool runs, that the row the agent read still holds the values it passed; input_freshness is then
     fresh, stale (with the changed fields' names) or unknown. Only the names are saved, never the values.
+    fresh="free_slots" instead reruns the query of the verilays.read named free_slots, for this tool's
+    where values, and compares with what that read saw: for input that isn't in the arguments, like a slot being free.
     """
     if fields_to_compare is None:
         fields_to_compare = []
     # Fail open: a mistake here must not break the tool, only leave it unchecked.
     try:
-        if fresh is not None and not isinstance(fresh, Input):
-            raise TypeError(f"fresh must be verilays.Input(...), got {fresh!r}")
+        if fresh is not None and not isinstance(fresh, (Input, str)):
+            raise TypeError(f"fresh must be verilays.Input(...) or the name of a verilays.read, got {fresh!r}")
         parse_duration(deadline)
         parse_duration(duplicate_window)
         check = PostgresCheck(instance=instance, env_var=env_var, db=db, url_env=url_env, table=table,
@@ -461,8 +558,9 @@ def _postgres(tool_name: str | None = None, *, table: str, instance: str | None 
     record = _action(tool_name, system="postgres", check=dataclasses.asdict(check), deadline=deadline,
                      from_state=from_state, check_now=check_now, fresh=fresh)
 
+    # A read named by fresh= may be defined after this tool, so its arguments are checked when the tool runs.
     return _require_arguments(record, tool_name, check.fields_to_compare.values(), from_state,
-                              fresh.arguments() if fresh is not None else ())
+                              fresh.arguments() if isinstance(fresh, Input) else ())
 
 
 def _mysql(tool_name: str | None = None, *, table: str, instance: str | None = None, env_var: str | None = None,
@@ -719,6 +817,64 @@ def _custom(tool_name: str | None = None, *, find: Callable | None = None,
     record = _action(tool_name, system=system, verify=check_with_finder(find, lookup_name, compare),
                      deadline=deadline, saved_fields=(lookup_name, compared_arguments), check_now=check_now)
     return _require_arguments(record, tool_name, compared_arguments)
+
+
+def _read_postgres(name: str, *, table: str, where: list[str] | dict, fields: list[str] | None = None,
+                   instance: str | None = None, env_var: str | None = None) -> Callable:
+    """Remember what a read tool saw, so an action with fresh=name can tell whether it changed before the write.
+
+    After the tool returns, Postgres hashes the rows of `table` that `where` selects from the tool's
+    arguments, empty included: "Thursday 10:00 is free" is a read of no rows. Only the hash and the row
+    count are kept, in memory, never in the store. The tool's return value doesn't change, and a database
+    that's down only leaves the read unremembered, with a warning.
+
+    where: ["doctor_id", "day"], or {"doctor": "doctor_id"} (column: argument) when the names differ.
+    fields: the columns that count; leave it out to count every column of a selected row.
+    """
+    try:
+        spec = Read(name=name, table=table, where=where, fields=fields, instance=instance, env_var=env_var)
+    except (TypeError, ValueError) as e:
+        error = e
+        return lambda fn: _leave_unchecked(fn, name, error)
+
+    def decorate(fn):
+        takes = inspect.signature(fn).parameters
+        missing = [argument for argument in spec.where.values() if argument not in takes]
+        if missing:
+            return _leave_unchecked(fn, name, f"where names {missing}, which {fn.__name__} doesn't take")
+        if name in _read_specs:
+            log.warning("verilays.read %r is defined twice; actions with fresh=%r use the last one", name, name)
+        _read_specs[name] = spec
+        sig = inspect.signature(fn)
+
+        def arguments_of(args, kwargs):
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            return dict(bound.arguments)
+
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def wrapper(*args, **kwargs):
+                result = await fn(*args, **kwargs)
+                await asyncio.to_thread(_fingerprint_read, spec, arguments_of(args, kwargs))
+                return result
+        else:
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                result = fn(*args, **kwargs)
+                _fingerprint_read(spec, arguments_of(args, kwargs))
+                return result
+        return wrapper
+
+    return decorate
+
+
+class _Read:
+    """verilays.read.postgres(name, ...): remember what a read tool saw, for actions with fresh=name."""
+    postgres = staticmethod(_read_postgres)
+
+
+read = _Read()
 
 
 class _Action:

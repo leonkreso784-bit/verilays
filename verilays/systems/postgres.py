@@ -133,6 +133,24 @@ class Postgres(System):
             return {"rows": len(rows)}
         return {"rows": 1, "changed": [c for i, c in enumerate(columns) if not rows[0][f"same_{i}"]]}
 
+    def rows_fingerprint(self, client, read, arguments):
+        """The rows read.where selects now, as {"rows": n, "hash": md5 of them, None when there are none}.
+
+        Postgres builds the hash, so no row leaves the database: two fingerprints differ when a selected
+        row appeared, went or changed in a counted column. Rows are hashed in a fixed order.
+        """
+        columns = sql.SQL("*") if read.fields is None else sql.SQL(", ").join(map(sql.Identifier, read.fields))
+        query = sql.SQL(
+            "SELECT count(*) AS rows, md5(string_agg(r::text, E'\\n' ORDER BY r::text)) AS hash"
+            " FROM (SELECT {cols} FROM {table} WHERE {where}) r").format(
+            cols=columns,
+            table=sql.Identifier(read.table),
+            where=sql.SQL(" AND ").join(
+                sql.SQL("{} IS NOT DISTINCT FROM %s").format(sql.Identifier(c)) for c in read.where),
+        )
+        found = client.cursor(row_factory=dict_row).execute(query, list(read.values(arguments))).fetchone()
+        return {"rows": found["rows"], "hash": found["hash"]}
+
     def is_down(self, error):
         # Timed out or lost the connection. A wrong table (ProgrammingError) only fails its own row.
         return isinstance(error, psycopg.OperationalError)

@@ -22,7 +22,11 @@ def products(bookings, monkeypatch):
     bookings.execute("DROP TABLE IF EXISTS products")
     bookings.execute("CREATE TABLE products (id int PRIMARY KEY, sku text, price int, note text)")
     bookings.execute("INSERT INTO products VALUES (42, 'mug', %s, 'a')", (PRICE,))
+    # Tests here call start_run(), which sets this thread's run; each test starts, and leaves, outside any run.
+    reads, checks = verilays._reads.set(None), verilays._checks.set(None)
     yield bookings
+    verilays._reads.reset(reads)
+    verilays._checks.reset(checks)
     bookings.execute("DROP TABLE products")
     for connections in verilays._connections.values():
         for conn in connections.values():
@@ -288,3 +292,254 @@ def test_fresh_that_isnt_an_input_leaves_the_tool_unchecked(products, caplog):
 
     assert charge_dict(room=4) == {"id": 1}
     assert "fresh must be verilays.Input(...)" in caplog.text
+
+
+# ---- fresh="<read>": input that isn't in the tool's arguments (#205 2/4) ----
+
+@pytest.fixture
+def slots(products, monkeypatch):
+    """A clinic's booked slots: a free slot is one with no row. Each test starts with an empty memory of reads."""
+    products.execute("DROP TABLE IF EXISTS slots")
+    products.execute("CREATE TABLE slots (id serial PRIMARY KEY, doctor_id int, day date, hour int, patient text)")
+    monkeypatch.setattr(verilays, "_process_reads", verilays.collections.OrderedDict())
+    yield products
+    products.execute("DROP TABLE slots")
+
+
+def book_slot_row(doctor_id, day, hour, patient="walk-in"):
+    with psycopg.connect(DSN) as conn:
+        return conn.execute("INSERT INTO slots (doctor_id, day, hour, patient) VALUES (%s, %s, %s, %s) RETURNING id",
+                            (doctor_id, day, hour, patient)).fetchone()[0]
+
+
+@verilays.read.postgres("doctor_day", table="slots", where=["doctor_id", "day"])
+def free_hours(doctor_id, day):
+    with psycopg.connect(DSN) as conn:
+        taken = {r[0] for r in conn.execute("SELECT hour FROM slots WHERE doctor_id = %s AND day = %s",
+                                            (doctor_id, day))}
+    return [h for h in range(9, 17) if h not in taken]
+
+
+@verilays.action.postgres(table="slots", lookup_field="id", fields_to_compare=["doctor_id", "hour"], fresh="doctor_day")
+def book_slot(doctor_id, day, hour, patient):
+    return {"id": book_slot_row(doctor_id, day, hour, patient)}
+
+
+def test_a_free_slot_still_free_at_the_write_is_fresh_even_though_the_read_saw_no_rows(slots):
+    assert 10 in free_hours(doctor_id=7, day="2027-01-14")  # an empty day: the read saw no rows
+
+    book_slot(doctor_id=7, day="2027-01-14", hour=10, patient="Ana")
+
+    freshness = only_action(slots)["input_freshness"]
+    assert freshness["freshness"] == "fresh"
+    assert (freshness["rows_read"], freshness["rows_now"]) == (0, 0)  # the tool's own booking came after
+
+
+def test_a_slot_booked_by_hand_between_the_read_and_the_write_is_stale(slots):
+    free_hours(doctor_id=7, day="2027-01-14")
+    book_slot_row(7, "2027-01-14", 10, patient="booked at the desk")  # a person books it a minute later
+
+    book_slot(doctor_id=7, day="2027-01-14", hour=10, patient="Ana")
+
+    freshness = only_action(slots)["input_freshness"]
+    assert freshness["freshness"] == "stale"
+    assert freshness["read"] == "doctor_day"
+    assert (freshness["rows_read"], freshness["rows_now"]) == (0, 1)
+
+
+def test_a_changed_row_with_the_same_count_is_stale(slots):
+    book_slot_row(7, "2027-01-14", 9)
+    free_hours(doctor_id=7, day="2027-01-14")
+    with psycopg.connect(DSN) as conn:
+        conn.execute("UPDATE slots SET hour = 10")  # moved, not added: same count, different rows
+
+    book_slot(doctor_id=7, day="2027-01-14", hour=11, patient="Ana")
+
+    freshness = only_action(slots)["input_freshness"]
+    assert freshness["freshness"] == "stale"
+    assert (freshness["rows_read"], freshness["rows_now"]) == (1, 1)
+
+
+def test_a_change_outside_the_rows_the_read_selected_is_not_stale(slots):
+    free_hours(doctor_id=7, day="2027-01-14")
+    book_slot_row(8, "2027-01-14", 10)  # another doctor
+    book_slot_row(7, "2027-01-15", 10)  # another day
+
+    book_slot(doctor_id=7, day="2027-01-14", hour=10, patient="Ana")
+
+    assert only_action(slots)["input_freshness"]["freshness"] == "fresh"
+
+
+def test_fields_limits_which_columns_count(slots):
+    @verilays.read.postgres("doctor_day_hours", table="slots", where=["doctor_id", "day"], fields=["hour"])
+    def taken_hours(doctor_id, day):
+        return []
+
+    @verilays.action.postgres(table="slots", lookup_field="id", fields_to_compare=["hour"], fresh="doctor_day_hours")
+    def book_by_hours(doctor_id, day, hour):
+        return {"id": book_slot_row(doctor_id, day, hour)}
+
+    book_slot_row(7, "2027-01-14", 9, patient="old name")
+    taken_hours(doctor_id=7, day="2027-01-14")
+    with psycopg.connect(DSN) as conn:
+        conn.execute("UPDATE slots SET patient = 'new name'")  # not a counted column
+
+    book_by_hours(doctor_id=7, day="2027-01-14", hour=11)
+
+    assert only_action(slots)["input_freshness"]["freshness"] == "fresh"
+
+
+def test_a_write_with_no_read_for_its_values_is_unknown(slots):
+    free_hours(doctor_id=7, day="2027-01-14")
+
+    book_slot(doctor_id=7, day="2027-01-15", hour=10, patient="Ana")  # a day the agent never read
+
+    freshness = only_action(slots)["input_freshness"]
+    assert freshness["freshness"] == "unknown"
+    assert freshness["reason"] == "doctor_day wasn't read for these values"
+
+
+def test_nothing_from_the_rows_reaches_the_store_or_the_memory(slots):
+    book_slot_row(7, "2027-01-14", 9, patient="Zdenka Horvat")
+    free_hours(doctor_id=7, day="2027-01-14")
+    book_slot_row(7, "2027-01-14", 10, patient="Marko Babić")
+
+    book_slot(doctor_id=7, day="2027-01-14", hour=11, patient="Ana")
+
+    assert "Zdenka" not in json.dumps(only_action(slots), default=str)
+    [memory] = verilays._process_reads.values()
+    assert set(memory) == {"rows", "hash"}
+    assert "Zdenka" not in json.dumps(memory)
+
+
+def test_start_run_keeps_each_runs_reads_apart(slots):
+    import contextvars
+
+    verilays.start_run()
+    free_hours(doctor_id=7, day="2027-01-14")  # this run read the day while it was empty
+    book_slot_row(7, "2027-01-14", 10)
+
+    def another_run():
+        verilays.start_run()
+        free_hours(doctor_id=7, day="2027-01-14")  # read after the booking: its own memory, not ours
+
+    contextvars.copy_context().run(another_run)
+    book_slot(doctor_id=7, day="2027-01-14", hour=10, patient="Ana")
+
+    assert only_action(slots)["input_freshness"]["freshness"] == "stale"
+    assert verilays._process_reads == {}  # inside a run nothing goes to the process's memory
+
+
+def test_a_read_whose_database_is_down_returns_unchanged_and_the_write_is_unknown(slots, monkeypatch, caplog):
+    monkeypatch.setenv("VERILAYS_POSTGRES", "postgresql://verilays:verilays@localhost:1/verilays")
+
+    with caplog.at_level(logging.WARNING, logger="verilays"):
+        assert free_hours(doctor_id=7, day="2027-01-14") == list(range(9, 17))
+        book_slot(doctor_id=7, day="2027-01-14", hour=10, patient="Ana")
+
+    assert only_action(slots)["input_freshness"]["freshness"] == "unknown"
+    assert "doctor_day not remembered" in caplog.text
+
+
+def test_an_async_read_is_remembered(slots):
+    @verilays.read.postgres("doctor_day_async", table="slots", where=["doctor_id", "day"])
+    async def free_hours_async(doctor_id, day):
+        return []
+
+    @verilays.action.postgres(table="slots", lookup_field="id", fields_to_compare=["hour"], fresh="doctor_day_async")
+    def book_after_async(doctor_id, day, hour):
+        return {"id": book_slot_row(doctor_id, day, hour)}
+
+    asyncio.run(free_hours_async(doctor_id=7, day="2027-01-14"))
+    book_slot_row(7, "2027-01-14", 10)
+    book_after_async(doctor_id=7, day="2027-01-14", hour=10)
+
+    assert only_action(slots)["input_freshness"]["freshness"] == "stale"
+
+
+def test_check_now_and_the_report_name_the_read_whose_rows_changed(slots, monkeypatch):
+    monkeypatch.setattr(verilays, "CHECK_NOW_SECONDS", 0.5)
+
+    @verilays.action.postgres(table="slots", lookup_field="id", fields_to_compare=["hour"], check_now=True,
+                              fresh="doctor_day")
+    def book_now(doctor_id, day, hour):
+        return {"id": book_slot_row(doctor_id, day, hour)}
+
+    verilays.start_run()
+    free_hours(doctor_id=7, day="2027-01-14")
+    book_slot_row(7, "2027-01-14", 10)
+    book_now(doctor_id=7, day="2027-01-14", hour=10)
+
+    assert "rows read by doctor_day changed before the write (0 → 1 rows)" in verilays.summary()
+    slots.execute("UPDATE verilays_actions SET status = 'verified'")
+    assert "rows read by doctor_day changed before the write (0 → 1 rows)" in report(DSN)
+
+
+def test_fresh_naming_a_read_that_doesnt_exist_is_unknown_and_the_tool_runs(slots, caplog):
+    @verilays.action.postgres(table="slots", lookup_field="id", fields_to_compare=["hour"], fresh="no_such_read")
+    def book_unknown(doctor_id, day, hour):
+        return {"id": book_slot_row(doctor_id, day, hour)}
+
+    with caplog.at_level(logging.WARNING, logger="verilays"):
+        assert book_unknown(doctor_id=7, day="2027-01-14", hour=10) == {"id": 1}
+
+    assert only_action(slots)["input_freshness"]["freshness"] == "unknown"
+    assert "no verilays.read named 'no_such_read'" in caplog.text
+
+
+def test_a_write_without_the_reads_where_arguments_is_unknown(slots, caplog):
+    @verilays.action.postgres(table="slots", lookup_field="id", fields_to_compare=["hour"], fresh="doctor_day")
+    def book_without_day(doctor_id, hour):
+        return {"id": book_slot_row(doctor_id, "2027-01-14", hour)}
+
+    with caplog.at_level(logging.WARNING, logger="verilays"):
+        book_without_day(doctor_id=7, hour=10)
+
+    assert only_action(slots)["input_freshness"]["freshness"] == "unknown"
+    assert "selects by 'day', which book_without_day doesn't take" in caplog.text
+
+
+def test_a_read_whose_where_names_an_argument_it_doesnt_take_runs_unremembered(slots, caplog):
+    with caplog.at_level(logging.WARNING, logger="verilays"):
+        @verilays.read.postgres("by_room", table="slots", where=["room"])
+        def free_rooms(doctor_id):
+            return [1]
+
+    assert free_rooms(doctor_id=7) == [1]
+    assert "by_room" not in verilays._read_specs
+    assert "where names ['room'], which free_rooms doesn't take" in caplog.text
+
+
+@pytest.mark.parametrize("bad", [
+    dict(name="", table="slots", where=["day"]),
+    dict(name="r", table="slots", where=[]),        # would count every row of the table
+    dict(name="r", table="slots", where=["day"], fields=[]),
+    dict(name="r", table="slots", where="day"),     # where is a list or dict
+    dict(name="r", table="slots", where=["day"], instance="a", env_var="B"),
+])
+def test_a_wrong_read_setting_fails_when_the_spec_is_built(bad):
+    with pytest.raises((TypeError, ValueError)):
+        verilays.freshness.Read(**bad)
+
+
+def test_where_values_that_are_lists_or_dates_dont_break_the_tools(slots):
+    @verilays.read.postgres("by_doctors", table="slots", where={"doctor_id": "doctor"})
+    def free_for(doctor):
+        return []
+
+    @verilays.action.postgres(table="slots", lookup_field="id", fields_to_compare=["hour"], fresh="by_doctors")
+    def book_for(doctor, hour):
+        return {"id": book_slot_row(7, "2027-01-14", hour)}
+
+    assert free_for(doctor=[7, 8]) == []          # a list can't be a SQL value here: the read runs unremembered
+    assert book_for(doctor=[7, 8], hour=10) == {"id": 1}
+    assert only_action(slots)["input_freshness"]["freshness"] == "unknown"
+
+
+def test_a_date_string_in_the_read_matches_a_date_in_the_write(slots):
+    import datetime
+
+    free_hours(doctor_id=7, day="2027-01-14")
+    book_slot(doctor_id=7, day=datetime.date(2027, 1, 14), hour=10, patient="Ana")
+
+    assert only_action(slots)["input_freshness"]["freshness"] == "fresh"

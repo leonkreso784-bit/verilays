@@ -200,6 +200,18 @@ def charge(product_id, amount): ...
 
 The action's `input_freshness` is then `fresh`, `stale` (naming the fields that changed, or the row that's gone) or `unknown` (the database didn't answer within 2 seconds; the tool still runs). It sits next to the status, not in place of it: a charge can be `verified` and built on a stale price, and the report lists it as `stale input`. With `check_now`, the agent's note says so too. Postgres does the comparing, so only the changed fields' names come back and are saved, never their values. The recheck runs before the tool, so the tool's own write to that row never counts as a change, but a change in the milliseconds between the recheck and the write isn't caught; to close that, put the condition in the write itself (`UPDATE ... WHERE id = %s AND price = %s`). A relative update like `stock = stock - 1` doesn't need `fresh=`.
 
+When what the agent relied on isn't in the tool's arguments, like "Thursday 10:00 is free", mark the read and name it in the write:
+
+```python
+@verilays.read.postgres("doctor_day", table="slots", where=["doctor_id", "day"])
+def free_hours(doctor_id, day): ...
+
+@verilays.action.postgres(table="slots", lookup_field="id", fields_to_compare=["doctor_id", "hour"], fresh="doctor_day")
+def book_slot(doctor_id, day, hour, patient): ...
+```
+
+After `free_hours` returns, Postgres hashes the rows of `slots` for that doctor and day, an empty result included; before `book_slot` runs, it hashes them again for the same doctor and day. A slot someone booked by hand in between is `stale` ("rows read by doctor_day changed before the write (0 → 1 rows)"). `fields=["hour"]` counts only those columns of the selected rows. Only the hash and the row count are kept, in the agent's memory, never in the store. Several agents in one process reading the same rows: call `verilays.start_run()` at the start of each run, so each compares with its own reads.
+
 **4. Run your agent, then read the report:**
 
 ```

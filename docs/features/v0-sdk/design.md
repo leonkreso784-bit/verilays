@@ -101,7 +101,7 @@ One table, `verilays_actions`, created by `verilays.init()` with `CREATE TABLE I
 | `status` | text |
 | `evidence` | jsonb null |
 | `duplicate_of` | uuid null |
-| `input_freshness` | jsonb null — set by `fresh=Input(...)` before the tool runs: `fresh`, `stale` (with the changed fields' names, never their values) or `unknown`. A column, not part of `evidence`, because each check replaces `evidence` |
+| `input_freshness` | jsonb null — set by `fresh=Input(...)` before the tool runs: `fresh`, `stale` (with the changed fields' names, or for `fresh="<read>"` the read's name and row counts, never a value) or `unknown`. A column, not part of `evidence`, because each check replaces `evidence` |
 | `attempts` | int |
 | `next_check_at` | timestamptz null |
 | `deadline_at` | timestamptz |
