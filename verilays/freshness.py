@@ -104,6 +104,22 @@ class Read:
         return self.name, json.dumps(self.values(arguments), default=str)
 
 
+class StaleInput(Exception):
+    """Raised instead of running a tool with on_stale="raise" (or on_unknown="raise") whose input didn't hold.
+
+    The message names the changed fields or the read, never a value. input_freshness is what the action stored.
+    """
+
+    def __init__(self, tool, input_freshness):
+        self.tool = tool
+        self.input_freshness = input_freshness
+        reason = describe(input_freshness) or "its input couldn't be rechecked"
+        super().__init__(f"{tool} didn't run: {reason}. Read the input again before retrying.")
+
+
+ON_STALE = ("record", "raise")
+
+
 def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 

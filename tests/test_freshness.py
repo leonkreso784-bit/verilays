@@ -704,3 +704,141 @@ def test_a_write_to_postgres_can_rest_on_rows_read_from_mysql(mysql_products, sl
 
     # The recheck went to MySQL, where the read was made, not to the action's Postgres.
     assert only_action(slots)["input_freshness"]["freshness"] == "stale"
+
+
+# ---- on_stale="raise" / on_unknown="raise": opt-in blocking (#205 4/4) ----
+
+def blocking_charge(**options):
+    """A charge tool with the given blocking options; .ran counts the times its body ran."""
+    @verilays.action.postgres(table="bookings", lookup_field="id", fields_to_compare=["room"],
+                              fresh=PRICE_INPUT, **options)
+    def charge_blocking(room, product_id, price):
+        charge_blocking.ran += 1
+        return {"id": insert_booking(room)}
+
+    charge_blocking.ran = 0
+    return charge_blocking
+
+
+def test_by_default_a_stale_input_never_stops_the_tool(products):
+    set_price(NEW_PRICE)
+    tool = blocking_charge()
+
+    assert tool(room=4, product_id=42, price=PRICE) == {"id": 1}
+    assert tool.ran == 1
+
+
+def test_on_stale_raise_doesnt_run_the_tool_and_raises_naming_only_the_field(products):
+    set_price(NEW_PRICE)
+    tool = blocking_charge(on_stale="raise")
+
+    with pytest.raises(verilays.StaleInput) as raised:
+        tool(room=4, product_id=42, price=PRICE)
+
+    assert tool.ran == 0  # the charge never happened
+    assert str(raised.value) == ("charge_blocking didn't run: input changed before the write: price. "
+                                 "Read the input again before retrying.")
+    assert raised.value.input_freshness["changed"] == ["price"]
+    row = only_action(products)
+    assert row["status"] == "failed"  # final: the worker never looks for a write that didn't happen
+    assert row["error"] == str(raised.value)
+    assert row["input_freshness"]["freshness"] == "stale"
+    assert str(PRICE) not in json.dumps(row, default=str)
+    assert str(NEW_PRICE) not in json.dumps(row, default=str)
+
+
+def test_on_stale_raise_runs_the_tool_when_the_input_is_fresh(products):
+    tool = blocking_charge(on_stale="raise")
+
+    assert tool(room=4, product_id=42, price=PRICE) == {"id": 1}
+    assert tool.ran == 1
+
+
+def test_on_stale_raise_still_runs_the_tool_when_the_recheck_cant_answer(products, monkeypatch):
+    monkeypatch.setenv("VERILAYS_POSTGRES", "postgresql://verilays:verilays@localhost:1/verilays")
+    tool = blocking_charge(on_stale="raise")
+
+    assert tool(room=4, product_id=42, price=PRICE) == {"id": 1}  # unknown isn't stale: fail open
+    assert only_action(products)["input_freshness"]["freshness"] == "unknown"
+
+
+def test_on_unknown_raise_blocks_when_the_recheck_cant_answer(products, monkeypatch):
+    monkeypatch.setenv("VERILAYS_POSTGRES", "postgresql://verilays:verilays@localhost:1/verilays")
+    tool = blocking_charge(on_stale="raise", on_unknown="raise")
+
+    with pytest.raises(verilays.StaleInput, match="charge_blocking didn't run: its input couldn't be rechecked"):
+        tool(room=4, product_id=42, price=PRICE)
+
+    assert tool.ran == 0
+    assert only_action(products)["status"] == "failed"
+
+
+def test_on_unknown_raise_alone_doesnt_block_a_stale_input(products):
+    set_price(NEW_PRICE)
+    tool = blocking_charge(on_unknown="raise")
+
+    assert tool(room=4, product_id=42, price=PRICE) == {"id": 1}  # each setting blocks only its own case
+    assert only_action(products)["input_freshness"]["freshness"] == "stale"
+
+
+def test_on_stale_raise_blocks_a_slot_booked_between_the_read_and_the_write(slots):
+    booked = []
+
+    @verilays.action.postgres(table="slots", lookup_field="id", fields_to_compare=["hour"], fresh="doctor_day",
+                              on_stale="raise")
+    def book_or_refuse(doctor_id, day, hour):
+        booked.append(hour)
+        return {"id": book_slot_row(doctor_id, day, hour)}
+
+    free_hours(doctor_id=7, day="2027-01-14")
+    book_slot_row(7, "2027-01-14", 10, patient="booked at the desk")
+
+    with pytest.raises(verilays.StaleInput, match=r"rows read by doctor_day changed before the write \(0 → 1 rows\)"):
+        book_or_refuse(doctor_id=7, day="2027-01-14", hour=10)
+    assert booked == []  # no double booking
+
+
+def test_on_stale_raise_blocks_an_async_tool(products):
+    set_price(NEW_PRICE)
+    ran = []
+
+    @verilays.action.postgres(table="bookings", lookup_field="id", fields_to_compare=["room"], fresh=PRICE_INPUT,
+                              on_stale="raise")
+    async def charge_async_blocking(room, product_id, price):
+        ran.append(room)
+        return {"id": insert_booking(room)}
+
+    with pytest.raises(verilays.StaleInput):
+        asyncio.run(charge_async_blocking(room=4, product_id=42, price=PRICE))
+    assert ran == []
+
+
+def test_on_stale_raise_blocks_on_mysql(mysql_products, products):
+    ran = []
+
+    @verilays.action.mysql(table="bookings", lookup_field="id", fields_to_compare=["room"], on_stale="raise",
+                           fresh=verilays.Input(table="products", key={"id": "product_id"}, fields=["price"]))
+    def mysql_charge_blocking(room, product_id, price):
+        ran.append(room)
+        return {"id": mysql_exec("INSERT INTO bookings (room) VALUES (%s)", (room,))}
+
+    mysql_exec("UPDATE products SET price = %s WHERE id = 42", (NEW_PRICE,))
+    with pytest.raises(verilays.StaleInput):
+        mysql_charge_blocking(room=4, product_id=42, price=PRICE)
+    assert ran == []
+
+
+@pytest.mark.parametrize("options, message", [
+    (dict(fresh=PRICE_INPUT, on_stale="block"), "on_stale must be one of"),
+    (dict(fresh=PRICE_INPUT, on_unknown=True), "on_unknown must be one of"),
+    (dict(on_stale="raise"), "on_stale='raise' needs fresh="),
+])
+def test_a_wrong_blocking_setting_leaves_the_tool_unchecked_and_running(products, caplog, options, message):
+    with caplog.at_level(logging.WARNING, logger="verilays"):
+        @verilays.action.postgres(table="bookings", lookup_field="id", fields_to_compare=["room"], **options)
+        def charge_misconfigured(room, product_id, price):
+            return {"id": insert_booking(room)}
+
+    set_price(NEW_PRICE)
+    assert charge_misconfigured(room=4, product_id=42, price=PRICE) == {"id": 1}  # fail open: never blocks
+    assert message in caplog.text

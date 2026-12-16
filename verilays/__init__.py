@@ -15,7 +15,7 @@ from collections.abc import Callable
 
 from verilays import freshness, store
 from verilays.checks import CHECKER_VERSION, CheckResult, ConfigError, by_column, check_with_finder
-from verilays.freshness import Input, Read
+from verilays.freshness import Input, Read, StaleInput
 from verilays.systems import SYSTEMS
 from verilays.systems.google_calendar import GoogleCalendarCheck
 from verilays.systems.mews import MewsCheck
@@ -419,7 +419,7 @@ def _arguments(name, bound, from_state):
 def _action(tool_name: str | None = None, *, system: str, verify: Callable | None = None, check: dict | None = None,
            deadline: str = "1m", from_state: bool = False,
            saved_fields: tuple[str, tuple[str, ...]] | None = None, check_now: bool = False,
-           fresh: Input | str | None = None) -> Callable:
+           fresh: Input | str | None = None, on_stale: str = "record", on_unknown: str = "record") -> Callable:
     """With check (saved in the row), the worker needs no app code; without it, verify is required.
 
     tool_name: the function's name when left out; pass it when the agent knows the tool by another name.
@@ -430,7 +430,8 @@ def _action(tool_name: str | None = None, *, system: str, verify: Callable | Non
     saved_fields: the lookup name and the argument names to keep for a finder-based check.
     check_now: also check the write right after the tool returns, for the run's note to the LLM (see _check_now).
     fresh: recheck the input against its source right before the tool runs (see _freshness).
-    The tool's return value doesn't change.
+    on_stale / on_unknown: "record" (the default) only stores what the recheck found; "raise" doesn't run
+    the tool and raises StaleInput instead (see _blocked). The tool's return value doesn't change.
     """
     deadline = parse_duration(deadline)
     # An Input is read from the action's own system; a read's name carries the system it was read from.
@@ -458,6 +459,11 @@ def _action(tool_name: str | None = None, *, system: str, verify: Callable | Non
                 if fresh is not None and arguments is not None:
                     # Before the tool: after it, the agent's own write would always look like a change.
                     input_freshness = await asyncio.to_thread(_freshness, name, system, fresh, arguments)
+                if fresh is not None and (blocked := _blocked(name, input_freshness, on_stale, on_unknown)):
+                    _record(name, system, arguments, None, deadline, status="failed", error=str(blocked),
+                            check=check, run_id=run_id, span_id=span_id, saved_fields=saved_fields,
+                            input_freshness=input_freshness)
+                    raise blocked
                 try:
                     result = await fn(*args, **kwargs)  # the only real difference: await
                 except Exception as e:
@@ -483,6 +489,11 @@ def _action(tool_name: str | None = None, *, system: str, verify: Callable | Non
                 if fresh is not None and arguments is not None:
                     # Before the tool: after it, the agent's own write would always look like a change.
                     input_freshness = _freshness(name, system, fresh, arguments)
+                if fresh is not None and (blocked := _blocked(name, input_freshness, on_stale, on_unknown)):
+                    _record(name, system, arguments, None, deadline, status="failed", error=str(blocked),
+                            check=check, run_id=run_id, span_id=span_id, saved_fields=saved_fields,
+                            input_freshness=input_freshness)
+                    raise blocked
                 try:
                     result = fn(*args, **kwargs)
                 except Exception as e:
@@ -501,10 +512,29 @@ def _action(tool_name: str | None = None, *, system: str, verify: Callable | Non
     return decorate
 
 
-def _check_fresh_setting(fresh):
-    """Raise TypeError for a fresh= that is neither verilays.Input(...) nor a read's name."""
+def _check_fresh_setting(fresh, on_stale="record", on_unknown="record"):
+    """Raise TypeError or ValueError for a fresh=, on_stale= or on_unknown= the decorator can't use."""
     if fresh is not None and not isinstance(fresh, (Input, str)):
         raise TypeError(f"fresh must be verilays.Input(...) or the name of a verilays.read, got {fresh!r}")
+    for setting, value in (("on_stale", on_stale), ("on_unknown", on_unknown)):
+        if value not in freshness.ON_STALE:
+            raise ValueError(f"{setting} must be one of {freshness.ON_STALE}, got {value!r}")
+        if value != "record" and fresh is None:
+            raise ValueError(f"{setting}={value!r} needs fresh=, which says what to recheck")
+
+
+def _blocked(name, input_freshness, on_stale, on_unknown):
+    """The StaleInput to raise instead of running the tool, or None to run it.
+
+    Blocking is opt-in per tool: by default Verilays never stops a tool. A stale input blocks with
+    on_stale="raise". unknown (the recheck didn't answer) runs the tool unless on_unknown="raise",
+    for a tool where not knowing is worse than not acting, like a charge.
+    """
+    state = (input_freshness or {}).get("freshness", "unknown")
+    if (state == "stale" and on_stale == "raise") or (state == "unknown" and on_unknown == "raise"):
+        log.warning("%s blocked: %s", name, freshness.describe(input_freshness) or "input not rechecked")
+        return StaleInput(name, input_freshness or _unknown())
+    return None
 
 
 def _fresh_arguments(fresh):
@@ -531,7 +561,8 @@ def _postgres(tool_name: str | None = None, *, table: str, instance: str | None 
               lookup_field: str | dict, fields_to_compare: list[str] | dict | None = None,
               deadline: str = "1m", duplicate_window: str = "1m", exists: bool = True,
               expected: dict | None = None, from_state: bool = False, check_now: bool = False,
-              fresh: Input | str | None = None) -> Callable:
+              fresh: Input | str | None = None, on_stale: str = "record",
+              on_unknown: str = "record") -> Callable:
     """The worker reads the database's URL from VERILAYS_POSTGRES and checks the row with pg_row_matches.
 
     instance: only when the agent writes to more than one database; instance="crm" reads VERILAYS_POSTGRES_CRM instead.
@@ -553,12 +584,14 @@ def _postgres(tool_name: str | None = None, *, table: str, instance: str | None 
     fresh, stale (with the changed fields' names) or unknown. Only the names are saved, never the values.
     fresh="free_slots" instead reruns the query of the verilays.read named free_slots, for this tool's
     where values, and compares with what that read saw: for input that isn't in the arguments, like a slot being free.
+    on_stale="raise": don't run the tool when the input is stale; raise verilays.StaleInput, naming what
+    changed, so the agent reads again. on_unknown="raise" also blocks when the recheck couldn't run.
     """
     if fields_to_compare is None:
         fields_to_compare = []
     # Fail open: a mistake here must not break the tool, only leave it unchecked.
     try:
-        _check_fresh_setting(fresh)
+        _check_fresh_setting(fresh, on_stale, on_unknown)
         parse_duration(deadline)
         parse_duration(duplicate_window)
         check = PostgresCheck(instance=instance, env_var=env_var, db=db, url_env=url_env, table=table,
@@ -569,7 +602,8 @@ def _postgres(tool_name: str | None = None, *, table: str, instance: str | None 
         return lambda fn: _leave_unchecked(fn, tool_name, error)
 
     record = _action(tool_name, system="postgres", check=dataclasses.asdict(check), deadline=deadline,
-                     from_state=from_state, check_now=check_now, fresh=fresh)
+                     from_state=from_state, check_now=check_now, fresh=fresh,
+                     on_stale=on_stale, on_unknown=on_unknown)
 
     return _require_arguments(record, tool_name, check.fields_to_compare.values(), from_state, _fresh_arguments(fresh))
 
@@ -579,7 +613,8 @@ def _mysql(tool_name: str | None = None, *, table: str, instance: str | None = N
            lookup_field: str | dict, fields_to_compare: list[str] | dict | None = None,
            deadline: str = "1m", duplicate_window: str = "1m", exists: bool = True,
            expected: dict | None = None, from_state: bool = False, check_now: bool = False,
-           fresh: Input | str | None = None) -> Callable:
+           fresh: Input | str | None = None, on_stale: str = "record",
+              on_unknown: str = "record") -> Callable:
     """The worker reads the database's URL from VERILAYS_MYSQL and checks the row with mysql_row_matches.
 
     instance: only when the agent writes to more than one database; instance="crm" reads VERILAYS_MYSQL_CRM instead.
@@ -602,7 +637,7 @@ def _mysql(tool_name: str | None = None, *, table: str, instance: str | None = N
         fields_to_compare = []
     # Fail open: a mistake here must not break the tool, only leave it unchecked.
     try:
-        _check_fresh_setting(fresh)
+        _check_fresh_setting(fresh, on_stale, on_unknown)
         parse_duration(deadline)
         parse_duration(duplicate_window)
         check = MySQLCheck(instance=instance, env_var=env_var, db=db, url_env=url_env, table=table,
@@ -613,7 +648,8 @@ def _mysql(tool_name: str | None = None, *, table: str, instance: str | None = N
         return lambda fn: _leave_unchecked(fn, tool_name, error)
 
     record = _action(tool_name, system="mysql", check=dataclasses.asdict(check), deadline=deadline,
-                     from_state=from_state, check_now=check_now, fresh=fresh)
+                     from_state=from_state, check_now=check_now, fresh=fresh,
+                     on_stale=on_stale, on_unknown=on_unknown)
 
     return _require_arguments(record, tool_name, check.fields_to_compare.values(), from_state, _fresh_arguments(fresh))
 

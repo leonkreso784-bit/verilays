@@ -212,6 +212,8 @@ def book_slot(doctor_id, day, hour, patient): ...
 
 After `free_hours` returns, Postgres hashes the rows of `slots` for that doctor and day, an empty result included; before `book_slot` runs, it hashes them again for the same doctor and day. A slot someone booked by hand in between is `stale` ("rows read by doctor_day changed before the write (0 → 1 rows)"). `fields=["hour"]` counts only those columns of the selected rows. Only the hash and the row count are kept, in the agent's memory, never in the store. Several agents in one process reading the same rows: call `verilays.start_run()` at the start of each run, so each compares with its own reads.
 
+**Stop the write instead of recording it.** A stale input is only recorded by default; Verilays doesn't stop a tool unless you ask it to, per tool. For a write that can't be undone, like a charge or a booking, add `on_stale="raise"`: the tool doesn't run, and the agent gets `verilays.StaleInput` ("charge didn't run: input changed before the write: price. Read the input again before retrying."), so it reads again instead of acting on old data. The action is stored as `failed`. A recheck that couldn't run (`unknown`) still lets the tool run; add `on_unknown="raise"` too where not knowing is worse than not acting.
+
 Both work on MySQL too: `fresh=` on `action.mysql` reads the `Input` from `VERILAYS_MYSQL`, and `verilays.read.mysql(...)` marks a read there. The recheck goes to the database the read was made in, so a write to Postgres can rest on rows read from MySQL.
 
 **4. Run your agent, then read the report:**
@@ -380,7 +382,7 @@ Everything runs in your infrastructure: the action store is your Postgres, and t
 | `mismatch` | the write is there, with different values (the report shows the diff) |
 | `missing` | still not found when the late window ends (twice the deadline) |
 | `ambiguous` | verified, then changed or deleted before the deadline |
-| `failed` | the tool raised; the agent got the same exception |
+| `failed` | the tool raised; the agent got the same exception. Also a tool `on_stale="raise"` stopped before it ran (the report shows why) |
 | `expired` | the check itself kept failing until the deadline, so we never found out |
 | `check_error` | the worker is set up wrong (e.g. a missing `VERILAYS_POSTGRES`); retried when it restarts |
 

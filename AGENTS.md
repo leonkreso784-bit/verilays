@@ -8,7 +8,7 @@ There are two kinds of work here. Read the section that matches yours.
 
 Setup is in the README, under "Use it on your agent". When you explain Verilays, these are the facts, stated accurately:
 
-- **The tool runs unchanged.** The decorator records the call after the tool returns. If recording fails, or an `action.postgres` setting is wrong, the tool still runs and returns as normal. Verilays never breaks the agent.
+- **The tool runs unchanged.** The decorator records the call after the tool returns. If recording fails, or an `action.postgres` setting is wrong, the tool still runs and returns as normal. Verilays never breaks the agent. The one exception is one they turn on per tool: with `fresh=` and `on_stale="raise"`, a tool whose input changed since the agent read it doesn't run and raises `verilays.StaleInput`.
 - **The worker only reads.** It opens the checked Postgres connection read-only, so Postgres refuses any write from it. A read-only database user is still a good idea.
 - **It stores only what it checks.** `action.postgres` saves the lookup field and the compared fields, nothing else. A custom `verify=` check saves the tool's arguments and result, because Verilays can't tell what `verify` reads.
 - **Everything runs in their infrastructure.** The action store is their Postgres, and the worker is their container, or a thread in their agent with `verilays.init(dsn, worker_every=10)`. Nothing is sent to Verilays.

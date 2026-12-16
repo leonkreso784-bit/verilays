@@ -115,6 +115,7 @@ Workers claim due rows with `FOR UPDATE SKIP LOCKED`, so several can run safely;
 ## Invariants
 
 - Verilays breaking (store down, check bug) never breaks the tool: catch, log a warning, continue.
+- The one way Verilays stops a tool is opt-in per tool: `fresh=` with `on_stale="raise"` (a stale input) or `on_unknown="raise"` (a recheck that couldn't run). The tool doesn't run, `StaleInput` is raised, and the action is stored `failed`. A wrong blocking setting leaves the tool unchecked, never blocked.
 - No retries, no repairs.
 - Nothing leaves the customer's environment in v0. Store, worker, and report are all local. Before anything ever leaves: default to status + ids only, and add redaction.
 - Logging: log each decision and the number behind it.
