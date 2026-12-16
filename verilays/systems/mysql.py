@@ -135,6 +135,48 @@ class MySQL(System):
                                       check.fields_to_compare, check.exists, check.expected)
         return check_row(params, result, row)
 
+    def input_changed(self, client, fresh, arguments):
+        """Which of fresh.fields differ in the source row now from the tool's arguments: for fresh=Input(...).
+
+        {"rows": n, "changed": [columns]}. MySQL does the comparing with <=>, as in mysql_row_matches,
+        so only 1/0 comes back, never a value from the row.
+        """
+        [(key_column, key_argument)] = fresh.key.items()
+        columns = list(fresh.fields)
+        same = ", ".join(f"{_ident(c)} <=> %s AS {_ident(f'same_{i}')}" for i, c in enumerate(columns))
+        query = f"SELECT {same} FROM {_ident(fresh.table)} WHERE {_ident(key_column)} = %s LIMIT 2"
+        values = [arguments[fresh.fields[c]] for c in columns]
+        with client.cursor(DictCursor) as cursor:
+            cursor.execute(query, [*values, arguments[key_argument]])
+            rows = cursor.fetchall()
+        if len(rows) != 1:
+            return {"rows": len(rows)}
+        return {"rows": 1, "changed": [c for i, c in enumerate(columns) if not rows[0][f"same_{i}"]]}
+
+    def rows_fingerprint(self, client, read, arguments):
+        """The rows read.where selects now, as {"rows": n, "hash": md5 of them, None when there are none}.
+
+        MySQL builds the hash, so no row leaves the database: an MD5 per row (of its counted columns as a
+        JSON array, so NULL and "" differ), in a fixed order, hashed together.
+        """
+        with client.cursor(DictCursor) as cursor:
+            columns = read.fields
+            if columns is None:
+                cursor.execute("SELECT COLUMN_NAME AS c FROM information_schema.COLUMNS"
+                               " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION",
+                               [read.table])
+                columns = [r["c"] for r in cursor.fetchall()]
+                if not columns:
+                    raise ConfigError(f"read {read.name}: no table {read.table!r} in this database")
+            # GROUP_CONCAT stops at 1024 bytes by default, which would hash only the first rows.
+            cursor.execute("SET SESSION group_concat_max_len = 1073741824")
+            row_hash = f"MD5(CAST(JSON_ARRAY({', '.join(map(_ident, columns))}) AS CHAR))"
+            where = " AND ".join(f"{_ident(c)} <=> %s" for c in read.where)
+            cursor.execute(f"SELECT COUNT(*) AS `rows`, MD5(GROUP_CONCAT({row_hash} ORDER BY {row_hash})) AS `hash`"
+                           f" FROM {_ident(read.table)} WHERE {where}", list(read.values(arguments)))
+            found = cursor.fetchone()
+        return {"rows": int(found["rows"]), "hash": found["hash"]}
+
     def is_down(self, error):
         # Timed out or lost the connection. A wrong table (1146) only fails its own row.
         return (isinstance(error, pymysql.err.OperationalError)

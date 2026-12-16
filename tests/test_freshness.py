@@ -360,6 +360,17 @@ def test_a_changed_row_with_the_same_count_is_stale(slots):
     assert (freshness["rows_read"], freshness["rows_now"]) == (1, 1)
 
 
+def test_values_that_would_read_the_same_joined_with_commas_are_different_rows(slots):
+    book_slot_row(7, "2027-01-14", 9, patient="x")
+    free_hours(doctor_id=7, day="2027-01-14")
+    with psycopg.connect(DSN) as conn:
+        conn.execute("UPDATE slots SET hour = NULL, patient = '9,x'")
+
+    book_slot(doctor_id=7, day="2027-01-14", hour=10, patient="Ana")
+
+    assert only_action(slots)["input_freshness"]["freshness"] == "stale"
+
+
 def test_a_change_outside_the_rows_the_read_selected_is_not_stale(slots):
     free_hours(doctor_id=7, day="2027-01-14")
     book_slot_row(8, "2027-01-14", 10)  # another doctor
@@ -543,3 +554,153 @@ def test_a_date_string_in_the_read_matches_a_date_in_the_write(slots):
     book_slot(doctor_id=7, day=datetime.date(2027, 1, 14), hour=10, patient="Ana")
 
     assert only_action(slots)["input_freshness"]["freshness"] == "fresh"
+
+
+# ---- MySQL (#205 3/4) ----
+
+from tests.conftest import MYSQL_DSN, mysql_conn  # noqa: E402
+
+
+@pytest.fixture
+def mysql_products(mysql_bookings, products, monkeypatch):
+    """The same products and slots, in MySQL; the actions' own store stays in Postgres."""
+    monkeypatch.setenv("VERILAYS_MYSQL", MYSQL_DSN)
+    monkeypatch.setattr(verilays, "_process_reads", verilays.collections.OrderedDict())
+    with mysql_bookings.cursor() as cursor:
+        cursor.execute("DROP TABLE IF EXISTS products")
+        cursor.execute("CREATE TABLE products (id INT PRIMARY KEY, sku VARCHAR(20), price INT, note VARCHAR(20))")
+        cursor.execute("INSERT INTO products VALUES (42, 'mug', %s, 'a')", (PRICE,))
+        cursor.execute("DROP TABLE IF EXISTS slots")
+        cursor.execute("CREATE TABLE slots (id INT AUTO_INCREMENT PRIMARY KEY, doctor_id INT, day DATE, hour INT,"
+                       " patient VARCHAR(40))")
+    yield mysql_bookings
+    with mysql_bookings.cursor() as cursor:
+        cursor.execute("DROP TABLE products")
+        cursor.execute("DROP TABLE slots")
+
+
+def mysql_exec(query, args=()):
+    conn = mysql_conn()
+    with conn.cursor() as cursor:
+        cursor.execute(query, args)
+        last = cursor.lastrowid
+    conn.close()
+    return last
+
+
+@verilays.action.mysql(table="bookings", lookup_field="id", fields_to_compare=["room"],
+                       fresh=verilays.Input(table="products", key={"id": "product_id"}, fields=["price"]))
+def mysql_charge(room, product_id, price):
+    return {"id": mysql_exec("INSERT INTO bookings (room) VALUES (%s)", (room,))}
+
+
+def test_mysql_an_unchanged_input_is_fresh(mysql_products, products):
+    mysql_charge(room=4, product_id=42, price=PRICE)
+
+    assert only_action(products)["input_freshness"]["freshness"] == "fresh"
+
+
+def test_mysql_a_changed_input_is_stale_naming_only_the_field(mysql_products, products):
+    mysql_exec("UPDATE products SET price = %s WHERE id = 42", (NEW_PRICE,))
+
+    mysql_charge(room=4, product_id=42, price=PRICE)
+
+    row = only_action(products)
+    assert row["input_freshness"]["changed"] == ["price"]
+    assert str(NEW_PRICE) not in json.dumps(row, default=str)
+
+
+def test_mysql_a_deleted_source_row_is_stale(mysql_products, products):
+    mysql_exec("DELETE FROM products WHERE id = 42")
+
+    mysql_charge(room=4, product_id=42, price=PRICE)
+
+    assert only_action(products)["input_freshness"]["row_gone"] is True
+
+
+def test_mysql_a_database_that_is_down_is_unknown_and_the_tool_runs(mysql_products, products, monkeypatch):
+    monkeypatch.setenv("VERILAYS_MYSQL", "mysql://verilays:verilays@127.0.0.1:1/verilays")
+
+    assert mysql_charge(room=4, product_id=42, price=PRICE) == {"id": 1}
+
+    assert only_action(products)["input_freshness"]["freshness"] == "unknown"
+
+
+@verilays.read.mysql("mysql_doctor_day", table="slots", where=["doctor_id", "day"])
+def mysql_free_hours(doctor_id, day):
+    return []
+
+
+@verilays.action.mysql(table="slots", lookup_field="id", fields_to_compare=["hour"], fresh="mysql_doctor_day")
+def mysql_book_slot(doctor_id, day, hour):
+    return {"id": mysql_exec("INSERT INTO slots (doctor_id, day, hour) VALUES (%s, %s, %s)", (doctor_id, day, hour))}
+
+
+def test_mysql_a_free_slot_still_free_is_fresh_and_one_booked_by_hand_is_stale(mysql_products, products):
+    mysql_free_hours(doctor_id=7, day="2027-01-14")
+    mysql_book_slot(doctor_id=7, day="2027-01-14", hour=10)
+    mysql_free_hours(doctor_id=7, day="2027-01-15")
+    mysql_exec("INSERT INTO slots (doctor_id, day, hour) VALUES (7, '2027-01-15', 10)")  # booked at the desk
+    mysql_book_slot(doctor_id=7, day="2027-01-15", hour=10)
+
+    first, second = products.execute("SELECT input_freshness FROM verilays_actions ORDER BY created_at").fetchall()
+    assert first["input_freshness"]["freshness"] == "fresh"
+    assert second["input_freshness"]["freshness"] == "stale"
+    assert (second["input_freshness"]["rows_read"], second["input_freshness"]["rows_now"]) == (0, 1)
+
+
+def test_mysql_values_that_would_read_the_same_joined_with_commas_are_different_rows(mysql_products, products):
+    mysql_exec("INSERT INTO slots (doctor_id, day, hour, patient) VALUES (7, '2027-01-14', 9, 'x')")
+    mysql_free_hours(doctor_id=7, day="2027-01-14")
+    # Joined with commas, skipping NULLs, both rows read "1,7,2027-01-14,9,x".
+    mysql_exec("UPDATE slots SET hour = NULL, patient = '9,x'")
+
+    mysql_book_slot(doctor_id=7, day="2027-01-14", hour=10)
+
+    assert only_action(products)["input_freshness"]["freshness"] == "stale"
+
+
+def test_mysql_a_change_in_the_last_of_many_rows_is_seen(mysql_products, products):
+    # Past GROUP_CONCAT's default 1024 bytes, which would hash only the first rows.
+    for hour in range(200):
+        mysql_exec("INSERT INTO slots (doctor_id, day, hour, patient) VALUES (7, '2027-01-14', %s, 'x')", (hour,))
+    mysql_free_hours(doctor_id=7, day="2027-01-14")
+    mysql_exec("UPDATE slots SET patient = 'y' WHERE hour = 199")
+
+    mysql_book_slot(doctor_id=7, day="2027-01-14", hour=300)
+
+    freshness = only_action(products)["input_freshness"]
+    assert freshness["freshness"] == "stale"
+    assert (freshness["rows_read"], freshness["rows_now"]) == (200, 200)
+
+
+def test_mysql_fields_limits_which_columns_count(mysql_products, products):
+    @verilays.read.mysql("mysql_hours", table="slots", where=["doctor_id", "day"], fields=["hour"])
+    def mysql_taken_hours(doctor_id, day):
+        return []
+
+    @verilays.action.mysql(table="slots", lookup_field="id", fields_to_compare=["hour"], fresh="mysql_hours")
+    def mysql_book_by_hours(doctor_id, day, hour):
+        return {"id": mysql_exec("INSERT INTO slots (doctor_id, day, hour) VALUES (%s, %s, %s)",
+                                 (doctor_id, day, hour))}
+
+    mysql_exec("INSERT INTO slots (doctor_id, day, hour, patient) VALUES (7, '2027-01-14', 9, 'old')")
+    mysql_taken_hours(doctor_id=7, day="2027-01-14")
+    mysql_exec("UPDATE slots SET patient = 'new'")
+
+    mysql_book_by_hours(doctor_id=7, day="2027-01-14", hour=11)
+
+    assert only_action(products)["input_freshness"]["freshness"] == "fresh"
+
+
+def test_a_write_to_postgres_can_rest_on_rows_read_from_mysql(mysql_products, slots):
+    @verilays.action.postgres(table="slots", lookup_field="id", fields_to_compare=["hour"], fresh="mysql_doctor_day")
+    def book_in_postgres(doctor_id, day, hour):
+        return {"id": book_slot_row(doctor_id, day, hour)}
+
+    mysql_free_hours(doctor_id=7, day="2027-01-14")
+    mysql_exec("INSERT INTO slots (doctor_id, day, hour) VALUES (7, '2027-01-14', 10)")
+    book_in_postgres(doctor_id=7, day="2027-01-14", hour=10)
+
+    # The recheck went to MySQL, where the read was made, not to the action's Postgres.
+    assert only_action(slots)["input_freshness"]["freshness"] == "stale"

@@ -62,8 +62,10 @@ class Read:
     where: ["doctor_id", "day"] selects rows whose columns equal the arguments of the same name;
     {"doctor": "doctor_id"} selects column doctor = the argument doctor_id.
     fields: the columns that count; None counts every column, so any change to a selected row is a change.
+    system: where the rows live, set by the decorator (verilays.read.postgres, verilays.read.mysql).
     """
     name: str
+    system: str = "postgres"
     table: str
     where: list | dict
     fields: list | None = None

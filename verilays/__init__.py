@@ -20,7 +20,7 @@ from verilays.systems import SYSTEMS
 from verilays.systems.google_calendar import GoogleCalendarCheck
 from verilays.systems.mews import MewsCheck
 from verilays.systems.mongodb import MongoCheck
-from verilays.systems.mysql import MySQLCheck
+from verilays.systems.mysql import MySQL, MySQLCheck
 from verilays.systems.postgres import Postgres, PostgresCheck
 from verilays.systems.stripe import StripeCheck
 from opentelemetry import trace
@@ -192,7 +192,7 @@ def _check_now(name, system, check, verify, row):
 FRESH_SECONDS = 2
 
 # The systems fresh=Input(...) can read a source row from: system name → the System with input_changed.
-_INPUT_SYSTEMS = {"postgres": Postgres()}
+_INPUT_SYSTEMS = {"postgres": Postgres(), "mysql": MySQL()}
 
 
 def _read_input(system, fresh, arguments, method="input_changed"):
@@ -300,7 +300,8 @@ def _read_freshness(name, system, read_name, arguments):
     if before is None:
         # Nothing to compare with: the read didn't run for these values, or its own fingerprint failed.
         return _unknown(f"{read_name} wasn't read for these values")
-    now = _within_budget(name, "input not rechecked", _read_input, system, spec, arguments, "rows_fingerprint")
+    # The read's own system: a write to one database can rest on rows read from another.
+    now = _within_budget(name, "input not rechecked", _read_input, spec.system, spec, arguments, "rows_fingerprint")
     return _unknown() if now is None else freshness.judge_read(read_name, before, now)
 
 
@@ -318,7 +319,7 @@ def _remember_fingerprint(spec, arguments):
     except KeyError as e:
         log.warning("%s not remembered: it selects by %s, which the tool doesn't take", spec.name, e)
         return
-    fingerprint = _within_budget(spec.name, "not remembered", _read_input, "postgres", spec, arguments,
+    fingerprint = _within_budget(spec.name, "not remembered", _read_input, spec.system, spec, arguments,
                                  "rows_fingerprint")
     if fingerprint is not None:
         _remember_read(key, fingerprint)
@@ -418,7 +419,7 @@ def _arguments(name, bound, from_state):
 def _action(tool_name: str | None = None, *, system: str, verify: Callable | None = None, check: dict | None = None,
            deadline: str = "1m", from_state: bool = False,
            saved_fields: tuple[str, tuple[str, ...]] | None = None, check_now: bool = False,
-           fresh: Input | None = None) -> Callable:
+           fresh: Input | str | None = None) -> Callable:
     """With check (saved in the row), the worker needs no app code; without it, verify is required.
 
     tool_name: the function's name when left out; pass it when the agent knows the tool by another name.
@@ -432,7 +433,8 @@ def _action(tool_name: str | None = None, *, system: str, verify: Callable | Non
     The tool's return value doesn't change.
     """
     deadline = parse_duration(deadline)
-    if fresh is not None and system not in _INPUT_SYSTEMS:
+    # An Input is read from the action's own system; a read's name carries the system it was read from.
+    if isinstance(fresh, Input) and system not in _INPUT_SYSTEMS:
         raise TypeError(f"fresh=Input(...) reads from {sorted(_INPUT_SYSTEMS)}, not {system!r}")
     if check is None:
         if not callable(verify):
@@ -499,6 +501,18 @@ def _action(tool_name: str | None = None, *, system: str, verify: Callable | Non
     return decorate
 
 
+def _check_fresh_setting(fresh):
+    """Raise TypeError for a fresh= that is neither verilays.Input(...) nor a read's name."""
+    if fresh is not None and not isinstance(fresh, (Input, str)):
+        raise TypeError(f"fresh must be verilays.Input(...) or the name of a verilays.read, got {fresh!r}")
+
+
+def _fresh_arguments(fresh):
+    """The tool arguments an Input rechecks. A read named by fresh= may be defined after the tool,
+    so its arguments are checked when the tool runs."""
+    return fresh.arguments() if isinstance(fresh, Input) else ()
+
+
 def _with_input(outcome, input_freshness):
     """A check_now outcome, plus the input recheck when the tool has fresh=Input(...)."""
     if input_freshness is None:
@@ -517,7 +531,7 @@ def _postgres(tool_name: str | None = None, *, table: str, instance: str | None 
               lookup_field: str | dict, fields_to_compare: list[str] | dict | None = None,
               deadline: str = "1m", duplicate_window: str = "1m", exists: bool = True,
               expected: dict | None = None, from_state: bool = False, check_now: bool = False,
-              fresh: Input | None = None) -> Callable:
+              fresh: Input | str | None = None) -> Callable:
     """The worker reads the database's URL from VERILAYS_POSTGRES and checks the row with pg_row_matches.
 
     instance: only when the agent writes to more than one database; instance="crm" reads VERILAYS_POSTGRES_CRM instead.
@@ -544,8 +558,7 @@ def _postgres(tool_name: str | None = None, *, table: str, instance: str | None 
         fields_to_compare = []
     # Fail open: a mistake here must not break the tool, only leave it unchecked.
     try:
-        if fresh is not None and not isinstance(fresh, (Input, str)):
-            raise TypeError(f"fresh must be verilays.Input(...) or the name of a verilays.read, got {fresh!r}")
+        _check_fresh_setting(fresh)
         parse_duration(deadline)
         parse_duration(duplicate_window)
         check = PostgresCheck(instance=instance, env_var=env_var, db=db, url_env=url_env, table=table,
@@ -558,16 +571,15 @@ def _postgres(tool_name: str | None = None, *, table: str, instance: str | None 
     record = _action(tool_name, system="postgres", check=dataclasses.asdict(check), deadline=deadline,
                      from_state=from_state, check_now=check_now, fresh=fresh)
 
-    # A read named by fresh= may be defined after this tool, so its arguments are checked when the tool runs.
-    return _require_arguments(record, tool_name, check.fields_to_compare.values(), from_state,
-                              fresh.arguments() if isinstance(fresh, Input) else ())
+    return _require_arguments(record, tool_name, check.fields_to_compare.values(), from_state, _fresh_arguments(fresh))
 
 
 def _mysql(tool_name: str | None = None, *, table: str, instance: str | None = None, env_var: str | None = None,
            db: str | None = None, url_env: str | None = None,
            lookup_field: str | dict, fields_to_compare: list[str] | dict | None = None,
            deadline: str = "1m", duplicate_window: str = "1m", exists: bool = True,
-           expected: dict | None = None, from_state: bool = False, check_now: bool = False) -> Callable:
+           expected: dict | None = None, from_state: bool = False, check_now: bool = False,
+           fresh: Input | str | None = None) -> Callable:
     """The worker reads the database's URL from VERILAYS_MYSQL and checks the row with mysql_row_matches.
 
     instance: only when the agent writes to more than one database; instance="crm" reads VERILAYS_MYSQL_CRM instead.
@@ -584,11 +596,13 @@ def _mysql(tool_name: str | None = None, *, table: str, instance: str | None = N
     expected: {"status": "cancelled"} for values the tool sets that aren't its arguments;
     a field in both fields_to_compare and expected is checked against expected.
     check_now: also check the write right after the tool returns, for the run's note to the LLM.
+    fresh: as on action.postgres; an Input is read from VERILAYS_MYSQL (or its instance/env_var).
     """
     if fields_to_compare is None:
         fields_to_compare = []
     # Fail open: a mistake here must not break the tool, only leave it unchecked.
     try:
+        _check_fresh_setting(fresh)
         parse_duration(deadline)
         parse_duration(duplicate_window)
         check = MySQLCheck(instance=instance, env_var=env_var, db=db, url_env=url_env, table=table,
@@ -599,9 +613,9 @@ def _mysql(tool_name: str | None = None, *, table: str, instance: str | None = N
         return lambda fn: _leave_unchecked(fn, tool_name, error)
 
     record = _action(tool_name, system="mysql", check=dataclasses.asdict(check), deadline=deadline,
-                     from_state=from_state, check_now=check_now)
+                     from_state=from_state, check_now=check_now, fresh=fresh)
 
-    return _require_arguments(record, tool_name, check.fields_to_compare.values(), from_state)
+    return _require_arguments(record, tool_name, check.fields_to_compare.values(), from_state, _fresh_arguments(fresh))
 
 
 def _mongodb(tool_name: str | None = None, *, collection: str, instance: str | None = None, env_var: str | None = None,
@@ -819,11 +833,11 @@ def _custom(tool_name: str | None = None, *, find: Callable | None = None,
     return _require_arguments(record, tool_name, compared_arguments)
 
 
-def _read_postgres(name: str, *, table: str, where: list[str] | dict, fields: list[str] | None = None,
-                   instance: str | None = None, env_var: str | None = None) -> Callable:
+def _read(system: str, name: str, *, table: str, where: list[str] | dict, fields: list[str] | None = None,
+          instance: str | None = None, env_var: str | None = None) -> Callable:
     """Remember what a read tool saw, so an action with fresh=name can tell whether it changed before the write.
 
-    After the tool returns, Postgres hashes the rows of `table` that `where` selects from the tool's
+    After the tool returns, the database (VERILAYS_POSTGRES or VERILAYS_MYSQL) hashes the rows of `table` that `where` selects from the tool's
     arguments, empty included: "Thursday 10:00 is free" is a read of no rows. Only the hash and the row
     count are kept, in memory, never in the store. The tool's return value doesn't change, and a database
     that's down only leaves the read unremembered, with a warning.
@@ -832,7 +846,8 @@ def _read_postgres(name: str, *, table: str, where: list[str] | dict, fields: li
     fields: the columns that count; leave it out to count every column of a selected row.
     """
     try:
-        spec = Read(name=name, table=table, where=where, fields=fields, instance=instance, env_var=env_var)
+        spec = Read(name=name, system=system, table=table, where=where, fields=fields, instance=instance,
+                    env_var=env_var)
     except (TypeError, ValueError) as e:
         error = e
         return lambda fn: _leave_unchecked(fn, name, error)
@@ -870,8 +885,10 @@ def _read_postgres(name: str, *, table: str, where: list[str] | dict, fields: li
 
 
 class _Read:
-    """verilays.read.postgres(name, ...): remember what a read tool saw, for actions with fresh=name."""
-    postgres = staticmethod(_read_postgres)
+    """verilays.read.postgres(name, ...) and verilays.read.mysql(name, ...): remember what a read tool saw,
+    for actions with fresh=name."""
+    postgres = staticmethod(functools.partial(_read, "postgres"))
+    mysql = staticmethod(functools.partial(_read, "mysql"))
 
 
 read = _Read()
